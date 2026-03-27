@@ -1,0 +1,16 @@
+[project]
+name = "cd2-diff-importer"
+version = "0.1.0"
+description = "CLI tool to list and append Custom Difficulty v2 entries in CD2 save files"
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "MIT" }
+authors = [
+  { name = "Yyr3LL" }
+]
+
+[project.scripts]
+cd2-tool = "cd2_tool:main"
+
+[tool.pyinstaller]
+script = "cd2_tool.py"

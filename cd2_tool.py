@@ -1,5 +1,7 @@
 import argparse
+import datetime
 import json
+import shutil
 import struct
 import sys
 from pathlib import Path
@@ -94,6 +96,7 @@ def find_blocks(data):
                     'key_len_offset': key_len_offset,
                     'key': key,
                     'name': name,
+                    'parsed': parsed,
                 }
             )
 
@@ -162,6 +165,15 @@ def _load_entry_from_source(json_source):
     return entry
 
 
+def _load_entry_from_text(raw):
+    entry = json.loads(raw)
+    if not isinstance(entry, dict):
+        raise RuntimeError('Input JSON must be an object.')
+    if 'Name' not in entry:
+        raise RuntimeError('Input JSON must contain a "Name" field.')
+    return entry
+
+
 def _append_entry_to_data(source_data, new_entry):
     blocks = find_blocks(source_data)
 
@@ -192,6 +204,66 @@ def _append_entry_to_data(source_data, new_entry):
     return bytes(patched), old_map_size, new_map_size, old_map_count, new_map_count, key_name
 
 
+def _remove_entries_from_data(source_data, delete_indices):
+    blocks = find_blocks(source_data)
+    if not blocks:
+        raise RuntimeError('No difficulty blocks found in source save file.')
+
+    delete_indices = sorted(set(delete_indices))
+    for idx in delete_indices:
+        if idx < 0 or idx >= len(blocks):
+            raise RuntimeError(f'Invalid difficulty index: {idx}')
+
+    map_size_offset, map_count_offset = _find_difficulties_map_offsets(source_data, blocks)
+    old_map_size = struct.unpack_from('<Q', source_data, map_size_offset)[0]
+    old_map_count = struct.unpack_from('<I', source_data, map_count_offset)[0]
+
+    ranges = []
+    removed_names = []
+    for idx in delete_indices:
+        block = blocks[idx]
+        start = block.get('key_len_offset')
+        if start is None:
+            raise RuntimeError('Could not detect block key length offset for deletion.')
+        end = block['json_end'] + (1 if block['has_null'] else 0)
+        ranges.append((start, end))
+        removed_names.append(block.get('name') or block.get('key') or f'<index-{idx}>')
+
+    ranges.sort()
+    rebuilt = bytearray()
+    cursor = 0
+    removed_bytes = 0
+    for start, end in ranges:
+        rebuilt.extend(source_data[cursor:start])
+        removed_bytes += end - start
+        cursor = end
+    rebuilt.extend(source_data[cursor:])
+
+    new_map_size = old_map_size - removed_bytes
+    new_map_count = old_map_count - len(delete_indices)
+    struct.pack_into('<Q', rebuilt, map_size_offset, new_map_size)
+    struct.pack_into('<I', rebuilt, map_count_offset, new_map_count)
+
+    return bytes(rebuilt), old_map_size, new_map_size, old_map_count, new_map_count, removed_names
+
+
+def _create_backup_if_exists(path):
+    path_obj = Path(path)
+    if not path_obj.exists():
+        return None
+
+    timestamp = datetime.datetime.now().strftime('%Y%m%d-%H%M%S')
+    backup_path = path_obj.with_name(f'{path_obj.name}.bak.{timestamp}')
+    shutil.copy2(path_obj, backup_path)
+    return backup_path
+
+
+def _write_save_with_backup(dst_path, data):
+    backup_path = _create_backup_if_exists(dst_path)
+    Path(dst_path).write_bytes(data)
+    return backup_path
+
+
 def append_difficulty(src_path, dst_path, json_source):
     source_data = Path(src_path).read_bytes()
     new_entry = _load_entry_from_source(json_source)
@@ -199,9 +271,11 @@ def append_difficulty(src_path, dst_path, json_source):
         source_data, new_entry
     )
 
-    Path(dst_path).write_bytes(patched)
+    backup_path = _write_save_with_backup(dst_path, patched)
 
     print(f"Created: {dst_path}")
+    if backup_path:
+        print(f'Backup created: {backup_path}')
     print(f'Appended entry: {key_name}')
     print(f'Map bytes: {old_map_size} -> {new_map_size}')
     print(f'Map count: {old_map_count} -> {new_map_count}')
@@ -217,13 +291,254 @@ def append_many_difficulties(src_path, dst_path, json_sources):
         data, _, _, _, _, key_name = _append_entry_to_data(data, entry)
         names.append(key_name)
 
-    Path(dst_path).write_bytes(data)
+    backup_path = _write_save_with_backup(dst_path, data)
 
     print(f"Created: {dst_path}")
+    if backup_path:
+        print(f'Backup created: {backup_path}')
     print('Appended entries:')
     for number, name in enumerate(names, start=1):
         print(f'  {number}. {name}')
     print('NOTE: This append approach is experimental and may fail if the mod stores additional counters/indexes elsewhere.')
+
+
+def run_ui():
+    import tkinter as tk
+    from tkinter import filedialog, messagebox, ttk
+
+    settings_path = Path.home() / '.cd2_tool_ui_settings.json'
+
+    def load_settings():
+        if not settings_path.exists():
+            return {'src_sav': '', 'dst_sav': ''}
+        try:
+            parsed = json.loads(settings_path.read_text(encoding='utf-8'))
+        except Exception:
+            return {'src_sav': '', 'dst_sav': ''}
+        return {
+            'src_sav': parsed.get('src_sav', ''),
+            'dst_sav': parsed.get('dst_sav', ''),
+        }
+
+    def save_settings():
+        settings_path.write_text(
+            json.dumps({'src_sav': src_var.get().strip(), 'dst_sav': dst_var.get().strip()}, ensure_ascii=False, indent=2),
+            encoding='utf-8',
+        )
+
+    def get_active_save_path():
+        src = src_var.get().strip()
+        dst = dst_var.get().strip()
+        if not src or not dst:
+            raise RuntimeError('Both source and destination save paths are required.')
+
+        dst_path = Path(dst)
+        if dst_path.exists():
+            return dst_path
+
+        src_path = Path(src)
+        if src_path.exists():
+            return src_path
+
+        raise RuntimeError('Neither destination nor source save exists.')
+
+    def get_active_data():
+        return get_active_save_path().read_bytes()
+
+    def rewrite_destination(data):
+        dst = dst_var.get().strip()
+        if not dst:
+            raise RuntimeError('Destination save path is required.')
+        backup_path = _write_save_with_backup(dst, data)
+        save_settings()
+        return backup_path
+
+    current_blocks = []
+
+    def render_current_block():
+        idx = diffs_combo.current()
+        details_text.configure(state='normal')
+        details_text.delete('1.0', 'end')
+        if idx < 0 or idx >= len(current_blocks):
+            details_text.insert('1.0', '')
+            details_text.configure(state='disabled')
+            return
+        details_text.insert('1.0', json.dumps(current_blocks[idx]['parsed'], ensure_ascii=False, indent=2))
+        details_text.configure(state='disabled')
+
+    def refresh_diffs():
+        nonlocal current_blocks
+        try:
+            data = get_active_data()
+            current_blocks = find_blocks(data)
+        except Exception as exc:
+            current_blocks = []
+            diffs_combo['values'] = []
+            diffs_combo.set('')
+            details_text.configure(state='normal')
+            details_text.delete('1.0', 'end')
+            details_text.insert('1.0', f'Cannot load save: {exc}')
+            details_text.configure(state='disabled')
+            return
+
+        labels = []
+        for number, block in enumerate(current_blocks, start=1):
+            key_name = block['key'] if block['key'] else '<no-key>'
+            diff_name = block['name'] if block['name'] else '<no-name>'
+            labels.append(f'{number:03d}. {diff_name} [{key_name}]')
+
+        diffs_combo['values'] = labels
+        if labels:
+            diffs_combo.current(0)
+        else:
+            diffs_combo.set('')
+        render_current_block()
+
+    def choose_source():
+        selected = filedialog.askopenfilename(title='Select source CD2.sav', filetypes=[('Save files', '*.sav*'), ('All files', '*.*')])
+        if selected:
+            src_var.set(selected)
+            save_settings()
+            refresh_diffs()
+
+    def choose_destination():
+        selected = filedialog.asksaveasfilename(
+            title='Select destination CD2.sav',
+            defaultextension='.sav',
+            filetypes=[('Save files', '*.sav*'), ('All files', '*.*')],
+        )
+        if selected:
+            dst_var.set(selected)
+            save_settings()
+            refresh_diffs()
+
+    def append_entry_from_raw(raw, source_label):
+        try:
+            data = get_active_data()
+            entry = _load_entry_from_text(raw)
+            patched, _, _, _, _, key_name = _append_entry_to_data(data, entry)
+            backup = rewrite_destination(patched)
+            refresh_diffs()
+        except Exception as exc:
+            messagebox.showerror('Append failed', str(exc))
+            return
+
+        backup_note = f'\nBackup: {backup}' if backup else ''
+        messagebox.showinfo('Append complete', f'Appended: {key_name}\nFrom: {source_label}{backup_note}')
+
+    def append_from_clipboard_event(_event=None):
+        try:
+            raw = root.clipboard_get()
+        except Exception as exc:
+            messagebox.showerror('Paste failed', f'Could not read clipboard: {exc}')
+            return 'break'
+        append_entry_from_raw(raw, 'clipboard')
+        return 'break'
+
+    def append_from_files():
+        selected = filedialog.askopenfilenames(title='Select JSON diff files', filetypes=[('JSON files', '*.json'), ('All files', '*.*')])
+        if not selected:
+            return
+
+        try:
+            data = get_active_data()
+            appended = []
+            for item in selected:
+                entry = _load_entry_from_source(item)
+                data, _, _, _, _, key_name = _append_entry_to_data(data, entry)
+                appended.append(key_name)
+            backup = rewrite_destination(data)
+            refresh_diffs()
+        except Exception as exc:
+            messagebox.showerror('Append files failed', str(exc))
+            return
+
+        appended_lines = '\n'.join(f'- {name}' for name in appended)
+        backup_note = f'\nBackup: {backup}' if backup else ''
+        messagebox.showinfo('Append complete', f'Appended entries:\n{appended_lines}{backup_note}')
+
+    def delete_selected():
+        idx = diffs_combo.current()
+        if idx < 0 or idx >= len(current_blocks):
+            messagebox.showwarning('Delete', 'No diff selected.')
+            return
+
+        selected_name = current_blocks[idx].get('name') or current_blocks[idx].get('key') or f'index {idx + 1}'
+        if not messagebox.askyesno('Confirm deletion', f'Delete selected diff: {selected_name}?'):
+            return
+
+        try:
+            data = get_active_data()
+            patched, _, _, _, _, removed = _remove_entries_from_data(data, [idx])
+            backup = rewrite_destination(patched)
+            refresh_diffs()
+        except Exception as exc:
+            messagebox.showerror('Delete failed', str(exc))
+            return
+
+        removed_lines = '\n'.join(f'- {name}' for name in removed)
+        backup_note = f'\nBackup: {backup}' if backup else ''
+        messagebox.showinfo('Delete complete', f'Removed entries:\n{removed_lines}{backup_note}')
+
+    settings = load_settings()
+
+    root = tk.Tk()
+    root.title('CD2 Diff Importer')
+    root.geometry('900x620')
+
+    frame = ttk.Frame(root, padding=10)
+    frame.pack(fill='both', expand=True)
+
+    src_var = tk.StringVar(value=settings['src_sav'])
+    dst_var = tk.StringVar(value=settings['dst_sav'])
+
+    ttk.Label(frame, text='Source save file (main CD2.sav):').grid(row=0, column=0, sticky='w')
+    ttk.Entry(frame, textvariable=src_var).grid(row=1, column=0, sticky='ew', padx=(0, 8))
+    ttk.Button(frame, text='Browse...', command=choose_source).grid(row=1, column=1, sticky='ew')
+
+    ttk.Label(frame, text='Destination save file (rewritten on append/delete):').grid(row=2, column=0, sticky='w', pady=(10, 0))
+    ttk.Entry(frame, textvariable=dst_var).grid(row=3, column=0, sticky='ew', padx=(0, 8))
+    ttk.Button(frame, text='Browse...', command=choose_destination).grid(row=3, column=1, sticky='ew')
+
+    ttk.Button(frame, text='Save settings + Reload', command=lambda: (save_settings(), refresh_diffs())).grid(row=4, column=0, columnspan=2, sticky='ew', pady=(10, 0))
+
+    ttk.Separator(frame).grid(row=5, column=0, columnspan=2, sticky='ew', pady=10)
+
+    ttk.Label(frame, text='All parsed diffs (dropdown):').grid(row=6, column=0, sticky='w')
+    diffs_combo = ttk.Combobox(frame, state='readonly')
+    diffs_combo.grid(row=7, column=0, columnspan=2, sticky='ew')
+    diffs_combo.bind('<<ComboboxSelected>>', lambda _event: render_current_block())
+
+    details_text = tk.Text(frame, wrap='none', height=20)
+    details_text.grid(row=8, column=0, columnspan=2, sticky='nsew', pady=(8, 0))
+    details_text.configure(state='disabled')
+
+    actions = ttk.Frame(frame)
+    actions.grid(row=9, column=0, columnspan=2, sticky='ew', pady=(10, 0))
+    actions.columnconfigure(0, weight=1)
+    actions.columnconfigure(1, weight=1)
+    actions.columnconfigure(2, weight=1)
+
+    ttk.Button(actions, text='Append JSON file(s)...', command=append_from_files).grid(row=0, column=0, sticky='ew', padx=(0, 6))
+    ttk.Button(actions, text='Paste JSON from clipboard (Ctrl+V)', command=append_from_clipboard_event).grid(row=0, column=1, sticky='ew', padx=6)
+    ttk.Button(actions, text='Delete selected diff', command=delete_selected).grid(row=0, column=2, sticky='ew', padx=(6, 0))
+
+    hint = ttk.Label(
+        frame,
+        text='Tip: Press Ctrl+V anywhere in this window to append JSON diff from clipboard automatically.',
+    )
+    hint.grid(row=10, column=0, columnspan=2, sticky='w', pady=(8, 0))
+
+    frame.columnconfigure(0, weight=1)
+    frame.rowconfigure(8, weight=1)
+
+    src_var.trace_add('write', lambda *_args: save_settings())
+    dst_var.trace_add('write', lambda *_args: save_settings())
+    root.bind_all('<Control-v>', append_from_clipboard_event)
+    root.bind_all('<Control-V>', append_from_clipboard_event)
+
+    refresh_diffs()
+    root.mainloop()
 
 
 def main():
@@ -245,6 +560,7 @@ def main():
     append_many_parser.add_argument('src_sav', help='Source save path (working input).')
     append_many_parser.add_argument('dst_sav', help='Destination save path (new output).')
     append_many_parser.add_argument('json_sources', nargs='+', help='One or more JSON file paths, or - to read one entry from stdin.')
+    subparsers.add_parser('ui', help='Launch Tkinter UI for listing, appending and deleting diffs.')
 
     args = parser.parse_args()
 
@@ -258,6 +574,10 @@ def main():
 
     if args.command == 'append-many':
         append_many_difficulties(args.src_sav, args.dst_sav, args.json_sources)
+        return
+
+    if args.command == 'ui':
+        run_ui()
         return
 
 

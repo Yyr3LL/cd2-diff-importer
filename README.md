@@ -6,6 +6,7 @@ It can:
 - list parsed difficulty entries
 - append one difficulty JSON entry
 - append multiple difficulty JSON entries in one run
+- run a Tkinter UI to inspect, append, and delete difficulties
 
 ## Important
 
@@ -40,6 +41,21 @@ Then paste JSON and press `Ctrl+D`.
 ```bash
 python3 cd2_tool.py append-many CD2.sav.backup CD2.sav.batch diff1.json diff2.json diff3.json
 ```
+
+### Tkinter UI
+
+```bash
+python3 cd2_tool.py ui
+```
+
+The UI supports:
+- saving source (`CD2.sav`) and destination file paths in a local settings file
+- listing all parsed diffs in a dropdown
+- showing full selected difficulty JSON
+- appending from clipboard JSON via `Ctrl+V`
+- appending from one or more JSON files
+- deleting the selected diff
+- automatic destination backup creation before each rewrite
 
 ## Building binaries
 

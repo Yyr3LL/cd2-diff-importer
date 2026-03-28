@@ -252,7 +252,7 @@ def _create_backup_if_exists(path):
     if not path_obj.exists():
         return None
 
-    timestamp = datetime.datetime.now().strftime('%Y%m%d-%H%M%S')
+    timestamp = datetime.datetime.now(datetime.UTC).strftime('%Y%m%d-%H%M%S')
     backup_path = path_obj.with_name(f'{path_obj.name}.bak.{timestamp}')
     shutil.copy2(path_obj, backup_path)
     return backup_path
@@ -262,6 +262,14 @@ def _write_save_with_backup(dst_path, data):
     backup_path = _create_backup_if_exists(dst_path)
     Path(dst_path).write_bytes(data)
     return backup_path
+
+
+def _get_block_display_name(block, fallback_index):
+    return block.get('name') or block.get('key') or '<no-name>'
+
+
+def _get_block_display_key(block):
+    return block.get('key') or '<no-key>'
 
 
 def append_difficulty(src_path, dst_path, json_source):
@@ -383,8 +391,8 @@ def run_ui():
 
         labels = []
         for number, block in enumerate(current_blocks, start=1):
-            key_name = block['key'] if block['key'] else '<no-key>'
-            diff_name = block['name'] if block['name'] else '<no-name>'
+            key_name = _get_block_display_key(block)
+            diff_name = _get_block_display_name(block, number - 1)
             labels.append(f'{number:03d}. {diff_name} [{key_name}]')
 
         diffs_combo['values'] = labels
@@ -463,7 +471,7 @@ def run_ui():
             messagebox.showwarning('Delete', 'No diff selected.')
             return
 
-        selected_name = current_blocks[idx].get('name') or current_blocks[idx].get('key') or f'index {idx + 1}'
+        selected_name = _get_block_display_name(current_blocks[idx], idx)
         if not messagebox.askyesno('Confirm deletion', f'Delete selected diff: {selected_name}?'):
             return
 
@@ -493,11 +501,13 @@ def run_ui():
     dst_var = tk.StringVar(value=settings['dst_sav'])
 
     ttk.Label(frame, text='Source save file (main CD2.sav):').grid(row=0, column=0, sticky='w')
-    ttk.Entry(frame, textvariable=src_var).grid(row=1, column=0, sticky='ew', padx=(0, 8))
+    src_entry = ttk.Entry(frame, textvariable=src_var)
+    src_entry.grid(row=1, column=0, sticky='ew', padx=(0, 8))
     ttk.Button(frame, text='Browse...', command=choose_source).grid(row=1, column=1, sticky='ew')
 
     ttk.Label(frame, text='Destination save file (rewritten on append/delete):').grid(row=2, column=0, sticky='w', pady=(10, 0))
-    ttk.Entry(frame, textvariable=dst_var).grid(row=3, column=0, sticky='ew', padx=(0, 8))
+    dst_entry = ttk.Entry(frame, textvariable=dst_var)
+    dst_entry.grid(row=3, column=0, sticky='ew', padx=(0, 8))
     ttk.Button(frame, text='Browse...', command=choose_destination).grid(row=3, column=1, sticky='ew')
 
     ttk.Button(frame, text='Save settings + Reload', command=lambda: (save_settings(), refresh_diffs())).grid(row=4, column=0, columnspan=2, sticky='ew', pady=(10, 0))
@@ -519,23 +529,24 @@ def run_ui():
     actions.columnconfigure(1, weight=1)
     actions.columnconfigure(2, weight=1)
 
+    is_macos = sys.platform == 'darwin'
+    shortcut_hint = 'Cmd+V' if is_macos else 'Ctrl+V'
     ttk.Button(actions, text='Append JSON file(s)...', command=append_from_files).grid(row=0, column=0, sticky='ew', padx=(0, 6))
-    ttk.Button(actions, text='Paste JSON from clipboard (Ctrl+V)', command=append_from_clipboard_event).grid(row=0, column=1, sticky='ew', padx=6)
+    ttk.Button(actions, text=f'Paste JSON from clipboard ({shortcut_hint})', command=append_from_clipboard_event).grid(row=0, column=1, sticky='ew', padx=6)
     ttk.Button(actions, text='Delete selected diff', command=delete_selected).grid(row=0, column=2, sticky='ew', padx=(6, 0))
 
-    hint = ttk.Label(
-        frame,
-        text='Tip: Press Ctrl+V anywhere in this window to append JSON diff from clipboard automatically.',
-    )
+    hint = ttk.Label(frame, text=f'Tip: Press {shortcut_hint} anywhere in this window to append JSON diff from clipboard automatically.')
     hint.grid(row=10, column=0, columnspan=2, sticky='w', pady=(8, 0))
 
     frame.columnconfigure(0, weight=1)
     frame.rowconfigure(8, weight=1)
 
-    src_var.trace_add('write', lambda *_args: save_settings())
-    dst_var.trace_add('write', lambda *_args: save_settings())
+    src_entry.bind('<FocusOut>', lambda _event: save_settings())
+    dst_entry.bind('<FocusOut>', lambda _event: save_settings())
     root.bind_all('<Control-v>', append_from_clipboard_event)
-    root.bind_all('<Control-V>', append_from_clipboard_event)
+    root.bind_all('<Command-v>', append_from_clipboard_event)
+    root.bind_all('<Cmd-v>', append_from_clipboard_event)
+    root.bind_all('<Meta-v>', append_from_clipboard_event)
 
     refresh_diffs()
     root.mainloop()

@@ -264,7 +264,7 @@ def _write_save_with_backup(dst_path, data):
     return backup_path
 
 
-def _get_block_display_name(block, fallback_index):
+def _get_block_display_name(block):
     return block.get('name') or block.get('key') or '<no-name>'
 
 
@@ -392,7 +392,7 @@ def run_ui():
         labels = []
         for number, block in enumerate(current_blocks, start=1):
             key_name = _get_block_display_key(block)
-            diff_name = _get_block_display_name(block, number - 1)
+            diff_name = _get_block_display_name(block)
             labels.append(f'{number:03d}. {diff_name} [{key_name}]')
 
         diffs_combo['values'] = labels
@@ -435,6 +435,9 @@ def run_ui():
         messagebox.showinfo('Append complete', f'Appended: {key_name}\nFrom: {source_label}{backup_note}')
 
     def append_from_clipboard_event(_event=None):
+        focused = root.focus_get()
+        if focused is not None and focused.winfo_class() in {'Entry', 'TEntry', 'Text'}:
+            return
         try:
             raw = root.clipboard_get()
         except Exception as exc:
@@ -471,7 +474,7 @@ def run_ui():
             messagebox.showwarning('Delete', 'No diff selected.')
             return
 
-        selected_name = _get_block_display_name(current_blocks[idx], idx)
+        selected_name = _get_block_display_name(current_blocks[idx])
         if not messagebox.askyesno('Confirm deletion', f'Delete selected diff: {selected_name}?'):
             return
 
@@ -544,9 +547,8 @@ def run_ui():
     src_entry.bind('<FocusOut>', lambda _event: save_settings())
     dst_entry.bind('<FocusOut>', lambda _event: save_settings())
     root.bind_all('<Control-v>', append_from_clipboard_event)
-    root.bind_all('<Command-v>', append_from_clipboard_event)
-    root.bind_all('<Cmd-v>', append_from_clipboard_event)
-    root.bind_all('<Meta-v>', append_from_clipboard_event)
+    if is_macos:
+        root.bind_all('<Command-v>', append_from_clipboard_event)
 
     refresh_diffs()
     root.mainloop()
